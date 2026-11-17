@@ -2863,13 +2863,25 @@ def _docker_daemon_likely_up() -> bool:
     return False
 
 
+# Outcome of the last `docker ps` attempt in this process: "ok" | "failed" | "no_cli" | "disabled" | "not_run".
+# Pre-flight only trusts "container not in docker ps → another project" when this is "ok".
+DOCKER_PS_STATUS = "not_run"
+
+
 def discover_docker_compose_services(all_git_paths: List[Path]) -> List[Dict[str, Any]]:
+    global DOCKER_PS_STATUS
     if os.environ.get("AGY_BRIDGE_NO_DOCKER") == "1":
+        DOCKER_PS_STATUS = "disabled"
         return []
     if not _path_prefixes(all_git_paths):
+        DOCKER_PS_STATUS = "not_run"
         return []
     docker_bin = _find_docker_bin()
-    if not docker_bin or not _docker_daemon_likely_up():
+    if not docker_bin:
+        DOCKER_PS_STATUS = "no_cli"
+        return []
+    if not _docker_daemon_likely_up():
+        DOCKER_PS_STATUS = "failed"
         return []
     try:
         r = subprocess.run(
@@ -2879,9 +2891,12 @@ def discover_docker_compose_services(all_git_paths: List[Path]) -> List[Dict[str
             timeout=DOCKER_PS_TIMEOUT_SEC,
         )
     except Exception:
+        DOCKER_PS_STATUS = "failed"
         return []
     if r.returncode != 0:
+        DOCKER_PS_STATUS = "failed"
         return []
+    DOCKER_PS_STATUS = "ok"
     return parse_docker_compose_ps(r.stdout, all_git_paths)
 
 
@@ -3282,13 +3297,18 @@ def preflight_port_conflicts(
     all_git_paths: List[Path],
     running: List[Dict[str, Any]],
     cache_dir: Optional[Path] = None,
+    docker_ps_status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Ports this worktree NEEDS (compose published ports + .env *PORT* keys) vs. who already holds them:
       - severity "block": compose port held by a neighbor worktree / another process → `docker compose up` would fail
       - severity "warn":  .env port held by an unrelated process (not from this repo or its worktrees)
     Ports held by this worktree's own running stack/app are treated as REUSE, not conflicts.
+    A Docker-backend holder is called "another project" only when `docker ps` succeeded (`docker_ps_status`
+    defaults to DOCKER_PS_STATUS); otherwise it may be our own stack → "warn", can't tell which project.
     """
+    if docker_ps_status is None:
+        docker_ps_status = DOCKER_PS_STATUS
     try:
         act_res = active_workspace.resolve()
     except Exception:
@@ -3357,9 +3377,14 @@ def preflight_port_conflicts(
             h = foreign[0]
             name = h["process"]
             low = name.lower()
-            if low.startswith(("com.docker", "vpnkit", "docker", "orbstack", "limactl", "ssh")) and h["pid"]:
-                name += " — a Docker container of ANOTHER project"
             need = needed[pt]
+            if low.startswith(("com.docker", "vpnkit", "docker", "orbstack", "limactl", "ssh")) and h["pid"]:
+                if docker_ps_status != "ok":
+                    conflicts.append({"port": pt, "severity": "warn", "sources": need["sources"],
+                                      "compose": need["compose"], "holder_kind": "docker_unknown",
+                                      "holder": f"Docker, can't tell which project (docker ps unavailable): `{name}` (PID {h['pid']})"})
+                    continue
+                name += " — a Docker container of ANOTHER project"
             conflicts.append({"port": pt, "severity": "block" if need["compose"] else "warn", "sources": need["sources"],
                               "compose": need["compose"], "holder_kind": "foreign",
                               "holder": f"unrelated process `{name}`" + (f" (PID {h['pid']})" if h["pid"] else "")})
@@ -3382,6 +3407,11 @@ def format_preflight_lines(conflicts: List[Dict[str, Any]], active_workspace: Pa
                 f"- **⛔ Compose pre-flight** (`{where}`, project `{comp.get('project', '')}`): wants host port "
                 f"`{c['port']}` ({src}) — already taken by {c['holder']} → change the port in `.env` "
                 f"or stop that {'process' if c['holder_kind'] == 'foreign' else 'stack'} BEFORE `docker compose up`"
+            )
+        elif c.get("holder_kind") == "docker_unknown":
+            lines.append(
+                f"- **⚠️ Port `{c['port']}` needed by this project** ({src}) is held by {c['holder']} "
+                f"→ if it's this project's own stack, reuse it; otherwise change the port in `.env` or stop that container"
             )
         else:
             lines.append(

@@ -950,6 +950,8 @@ class TestAgyBridgeV03(unittest.TestCase):
         fake = bindir / "docker-compose"
         fake.write_text(f"#!/bin/sh\necho \"$@\" > '{argv_log}'\n/bin/cat '{fx / 'config.json'}'\n", encoding="utf-8")
         fake.chmod(0o755)
+        # first exec of a brand-new script can take >1.5s on macOS (security scan): warm it up, relax timeout
+        subprocess.run([str(fake)], capture_output=True, timeout=30)
         repo = self.tmp_dir / "standalone-repo"
         self._init_git_repo(repo)
         shutil.copy(fx / "compose.yaml", repo / "compose.yaml")
@@ -959,7 +961,8 @@ class TestAgyBridgeV03(unittest.TestCase):
         env["PATH"] = str(bindir)
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(ab, "_find_docker_bin", return_value=None), \
-             mock.patch.object(ab, "STANDALONE_COMPOSE_CANDIDATES", ()):
+             mock.patch.object(ab, "STANDALONE_COMPOSE_CANDIDATES", ()), \
+             mock.patch.object(ab, "COMPOSE_CONFIG_TIMEOUT_SEC", 10):
             cmd = ab.find_compose_command()
             self.assertEqual(cmd, [str(fake)])
             self.assertEqual(ab.describe_compose_command(cmd), "standalone docker-compose")
@@ -978,6 +981,55 @@ class TestAgyBridgeV03(unittest.TestCase):
                 self.assertIsNone(ab.find_compose_command())
                 self.assertIsNone(ab.run_compose_config(repo))
             self.assertEqual(ab.describe_compose_command(None), "none")
+
+    def test_20_docker_backend_holder_unknown_when_docker_ps_unavailable(self) -> None:
+        from unittest import mock
+
+        repo = self.tmp_dir / "dockerps-repo"
+        self._init_git_repo(repo)
+        compose_ports = [{"port": 5432, "service": "db", "host_ip": "", "project": "dockerps-repo",
+                          "unit_dir": str(repo), "source": "compose:db"}]
+        backend = {5432: [{"pid": 812, "process": "com.docker.backend", "cwd": "/", "args": "com.docker.backend"}]}
+
+        # docker ps status is recorded: no CLI / daemon down / timeout / non-zero / ok
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_NO_DOCKER": ""}), \
+             mock.patch.object(ab, "_find_docker_bin", return_value=None):
+            ab.discover_docker_compose_services([repo])
+            self.assertEqual(ab.DOCKER_PS_STATUS, "no_cli")
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_NO_DOCKER": ""}), \
+             mock.patch.object(ab, "_find_docker_bin", return_value="/x/docker"), \
+             mock.patch.object(ab, "_docker_daemon_likely_up", return_value=True):
+            with mock.patch.object(ab.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 1)):
+                ab.discover_docker_compose_services([repo])
+                self.assertEqual(ab.DOCKER_PS_STATUS, "failed")
+            with mock.patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "Cannot connect")):
+                ab.discover_docker_compose_services([repo])
+                self.assertEqual(ab.DOCKER_PS_STATUS, "failed")
+            with mock.patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                ab.discover_docker_compose_services([repo])
+                self.assertEqual(ab.DOCKER_PS_STATUS, "ok")
+
+        def run(status: str):
+            with mock.patch.object(ab, "compose_preflight_ports", return_value=compose_ports), \
+                 mock.patch.object(ab, "find_port_holders", side_effect=lambda pts: {p: backend[p] for p in pts if p in backend}):
+                conf = ab.preflight_port_conflicts(repo, [repo], [], cache_dir=self.tmp_dir, docker_ps_status=status)
+            return conf, "\n".join(ab.format_preflight_lines(conf, repo))
+
+        # docker ps failed -> could be our own stack: warn, no "ANOTHER project"
+        conf, after = run("failed")
+        self.assertEqual([(c["port"], c["severity"]) for c in conf], [(5432, "warn")])
+        self.assertIn("can't tell which project (docker ps unavailable)", after)
+        self.assertNotIn("ANOTHER project", after)
+        self.assertNotIn("⛔", after)
+        conf_nc, _ = run("no_cli")
+        self.assertEqual(conf_nc[0]["severity"], "warn")
+
+        # docker ps ok but no container with that port -> unchanged block
+        conf, before = run("ok")
+        self.assertEqual([(c["port"], c["severity"]) for c in conf], [(5432, "block")])
+        self.assertIn("a Docker container of ANOTHER project", before)
+        self.assertIn("⛔ Compose pre-flight", before)
+        print("\nDOCKER-PS-OK   :", before, "\nDOCKER-PS-FAIL :", after)
 
 
 if __name__ == "__main__":
