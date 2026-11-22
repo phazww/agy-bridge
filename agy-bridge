@@ -142,13 +142,27 @@ def is_uuid(val: str) -> bool:
 def is_non_project_dir(p: Path) -> bool:
     try:
         resolved = p.expanduser().resolve()
-        return resolved in (
+        if resolved in (
             HOME.resolve(),
             DEFAULT_DOCS_DIR.resolve(),
             Path("/"),
             Path("/tmp").resolve(),
             Path("/var/tmp").resolve(),
+        ):
+            return True
+        s = str(resolved)
+        # Never treat IDE internal app-support / scratch-workspaces folders as user projects
+        home_str = str(HOME.resolve())
+        internal_prefixes = (
+            f"{home_str}/Library/Application Support/Claude/",
+            f"{home_str}/Library/Caches/",
+            f"{home_str}/.claude/",
+            f"{home_str}/.gemini/",
+            f"{home_str}/.codex/",
         )
+        if s.startswith(internal_prefixes) or "/scratch-workspaces/" in s or s.endswith("/scratch-workspaces"):
+            return True
+        return False
     except Exception:
         return True
 
@@ -829,9 +843,15 @@ def list_agy_projects() -> List[Dict[str, Any]]:
 
 
 def is_ephemeral_temp_dir(p: Path) -> bool:
-    """Returns True if path is inside /tmp or macOS /var/folders temporary directories."""
+    """Returns True if path is inside /tmp, macOS /var/folders, or Claude Desktop scratch-workspaces."""
     s = str(p.expanduser().resolve())
-    return s.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"))
+    if s.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")):
+        return True
+    if "/scratch-workspaces/" in s or s.endswith("/scratch-workspaces"):
+        return True
+    if re.search(r"/scratch-\d{4}-\d{2}-\d{2}-[0-9a-f]+(?:/|$)", s):
+        return True
+    return False
 
 
 def register_or_update_agy_project(
