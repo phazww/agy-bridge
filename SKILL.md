@@ -16,7 +16,7 @@ This skill and built-in MCP server (`agy_bridge`) connect **Antigravity 2.0**, *
 
 ### Built-In MCP Tools (`agy_bridge` MCP Server)
 Whenever the user says in chat *"continue from Claude"*, *"продолжи за Claude"*, *"что там делал другой агент"*, *"switch to Antigravity"*, or *"send to open Claude tab"*, call the built-in MCP tools directly (or run `~/.local/bin/ab`):
-- `bridge_get_state(project?)` — returns the live ~350-token Progress State, modified files matrix, `git status`, `StopFailure` rate-limit alerts, and recorded decisions/dead-ends.
+- `bridge_get_state(project?)` — returns the compact (≤500-token; `full=true` for everything) live Progress State, modified files matrix, `git status`, `StopFailure` rate-limit alerts, and recorded decisions/dead-ends.
 - `bridge_continue_task(project?, to_agent?, prompt?)` — 1-step failover: auto-detects the latest active or rate-limited project across all IDEs, syncs all 3 context layers, and either returns the recovery context in the current chat (`to_agent="current"`) or launches/messages the target IDE (`to_agent="agy"` or `"claude"`).
 - `bridge_send_to_claude(target, message)` — injects a message directly into a live open Claude Desktop / CLI tab via `/tmp/cc-socks/<pid>.sock`.
 - `bridge_spawn_agy_chat(project, prompt)` — registers the project in Antigravity 2.0 (Turbo + Allow + Eager) and launches + focuses a new live chat tab.

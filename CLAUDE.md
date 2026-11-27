@@ -15,7 +15,7 @@ Goal: ensure all AI coding IDEs share workspaces and worktrees, maintain **100% 
 ### Key Architectural Pillars:
 1. **Zero Git Noise (`write_tracked_docs=False` by default)**:
    - Tracked `CLAUDE.md` and `AGENTS.md` files are never dirtied by auto-state blocks.
-   - A token-lean (~350-token) progress state is written atomically (`0600`) with secret redaction (`redact_secrets`) to `.agy-bridge/LIVE_STATE.md` and `$(git rev-parse --git-common-dir)/agy-bridge/LIVE_STATE.md` (both excluded via `.git/info/exclude`).
+   - A progress state is written atomically (`0600`) with secret redaction (`redact_secrets`) to `.agy-bridge/LIVE_STATE.md` and `$(git rev-parse --git-common-dir)/agy-bridge/LIVE_STATE.md` (both excluded via `.git/info/exclude`), plus a compact `LIVE_STATE.compact.md` (≤500 tokens by chars/4, `AGY_BRIDGE_INJECT_TOKENS`; latest session per agent, ≤3 edited files per session) — **only the compact one is injected** into agents / `bridge_get_state`.
    - Agents receive `LIVE_STATE.md` **dynamically in memory** via `SessionStart` and `UserPromptSubmit` (`additionalContext` in Claude) / `PreInvocation` (`injectSteps.ephemeralMessage` in Antigravity).
    - **Delta Cursor (`cursor_<agent>.sha256`)**: if no other agent modified the project state between turns, mid-session hooks return **0 tokens** and run in `<5ms`.
 
@@ -37,6 +37,6 @@ Goal: ensure all AI coding IDEs share workspaces and worktrees, maintain **100% 
      - `bridge_search_history` — instant `FTS5` search across all project session histories.
 
 5. **3-Layer Lossless Memory**:
-   - **Layer 1 (`.agy-bridge/LIVE_STATE.md`, ~350 tokens)**: compact progress snapshot with `HEAD sha`, modified files matrix, `StopFailure` alerts, `decisions`/`dead_ends`, and latest outcomes.
+   - **Layer 1 (`.agy-bridge/LIVE_STATE.md` full on disk; `LIVE_STATE.compact.md` ≤500 tokens injected)**: progress snapshot with `HEAD sha`, modified files matrix, `StopFailure` alerts, `decisions`/`dead_ends`, and latest outcomes.
    - **Layer 2 (`HANDOFF_CONTEXT.md`)**: multi-agent context with uncommitted `git diff` and tool/reasoning chains.
    - **Layer 3 (`.agy-bridge/sessions/<agent>_<session_id>.md`)**: 100% unabridged session mirrors from Turn 1 to End.

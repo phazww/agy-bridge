@@ -78,6 +78,37 @@ DEFAULT_DOCS_DIR = HOME / "Documents"
 
 AUTO_STATE_START = "<!-- AGY-BRIDGE:AUTO-STATE:START -->"
 AUTO_STATE_END = "<!-- AGY-BRIDGE:AUTO-STATE:END -->"
+
+# What is INJECTED into an agent (SessionStart / UserPromptSubmit / PreInvocation / bridge_get_state) is a compact
+# rendering of LIVE_STATE.md, capped at ~this many tokens (estimated as len/4). The full file stays on disk.
+INJECT_TOKEN_BUDGET_DEFAULT = 500
+COMPACT_STATE_FILENAME = "LIVE_STATE.compact.md"
+
+
+def inject_token_budget() -> int:
+    try:
+        v = int(os.environ.get("AGY_BRIDGE_INJECT_TOKENS", "") or INJECT_TOKEN_BUDGET_DEFAULT)
+    except ValueError:
+        v = INJECT_TOKEN_BUDGET_DEFAULT
+    return max(120, min(v, 8000))
+
+
+def est_tokens(text: str) -> int:
+    return (len(text) + 3) // 4
+
+
+def fit_to_token_budget(text: str, budget_tokens: int) -> str:
+    """Safety net: cut whole lines from the tail (keeping the END marker) until len/4 fits the budget."""
+    if est_tokens(text) <= budget_tokens:
+        return text
+    lines = text.rstrip("\n").splitlines()
+    has_end = bool(lines) and lines[-1].strip() == AUTO_STATE_END
+    tail = [AUTO_STATE_END] if has_end else []
+    body = lines[:-1] if has_end else lines
+    note = "- *(trimmed to token budget — full state: `.agy-bridge/LIVE_STATE.md` or `bridge_get_state` with full=true)*"
+    while body and est_tokens("\n".join(body + [note] + tail) + "\n") > budget_tokens:
+        body.pop()
+    return "\n".join(body + [note] + tail) + "\n"
 AGY_RULE_MAX_BYTES = 23200  # Keep CLAUDE.md / AGENTS.md safely below Antigravity's 24,000-byte inline rule cap
 
 TURBO_SETTINGS = {
@@ -3443,6 +3474,45 @@ def format_preflight_lines(conflicts: List[Dict[str, Any]], active_workspace: Pa
     return lines
 
 
+def collect_state_context(active_workspace: Path, all_parsed_sessions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Everything both renderers (full + compact) need, gathered ONCE (git, lsof/docker, pre-flight)."""
+    _, branch_out, _ = run_git(active_workspace, ["branch", "--show-current"])
+    _, head_sha, _ = run_git(active_workspace, ["rev-parse", "--short", "HEAD"])
+    _, status_out, _ = run_git(active_workspace, ["status", "-s"])
+    _, diff_stat, _ = run_git(active_workspace, ["diff", "--stat"])
+    _, log_out, _ = run_git(active_workspace, ["log", "-n", "5", "--oneline"])
+    base_repo_w, _, all_wt_paths = resolve_repo_and_worktree(active_workspace)
+    dev_servers = discover_project_dev_servers(all_wt_paths)
+    dev_lines = list(format_dev_servers_lines(dev_servers, active_workspace))
+    pf_lines: List[str] = []
+    try:
+        pf_conflicts = preflight_port_conflicts(
+            active_workspace, all_wt_paths, dev_servers, cache_dir=get_git_common_bridge_dir(base_repo_w)
+        )
+        pf_lines = list(format_preflight_lines(pf_conflicts, active_workspace))
+    except Exception:
+        pass
+    wt_lines: List[str] = []
+    if len(all_wt_paths) > 1:
+        for wp in all_wt_paths:
+            if not wp.exists():
+                continue
+            _, w_br, _ = run_git(wp, ["branch", "--show-current"])
+            _, w_sha, _ = run_git(wp, ["rev-parse", "--short", "HEAD"])
+            _, w_st, _ = run_git(wp, ["status", "-s"])
+            dirty_cnt = len([ln for ln in (w_st or "").splitlines() if ln.strip()])
+            role_tag = "ACTIVE WORKTREE" if wp == active_workspace else ("BASE REPO" if wp == base_repo_w else "WORKTREE")
+            dirty_tag = f"⚠️ {dirty_cnt} uncommitted file(s)" if dirty_cnt > 0 else "clean"
+            wt_lines.append(f"- **`[{role_tag}]`** `{wp}` (`{w_br or 'HEAD'}@{w_sha or 'init'}`, {dirty_tag})")
+    return {
+        "branch": branch_out, "head": head_sha, "status": status_out, "diff_stat": diff_stat, "log": log_out,
+        "rep_sessions": select_representative_sessions(all_parsed_sessions, max_sessions=4),
+        "decisions": get_repo_decisions(active_workspace, limit=6),
+        "interrupted": get_recent_interrupted_events(active_workspace, limit=2),
+        "dev_lines": dev_lines, "pf_lines": pf_lines, "wt_lines": wt_lines,
+    }
+
+
 def build_auto_state_block(
     project_name: str,
     active_workspace: Path,
@@ -3450,24 +3520,21 @@ def build_auto_state_block(
     all_parsed_sessions: List[Dict[str, Any]],
     matched_sessions: List[Dict[str, Any]],
     max_budget_bytes: int = 4500,
+    ctx: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Layer 1: Builds the token-efficient (~400-token) Zero-Prompt `<!-- AGY-BRIDGE:AUTO-STATE:START/END -->`
-    Progress State block injected into `CLAUDE.md` and `AGENTS.md`.
+    Layer 1 (FULL, on disk): the complete Zero-Prompt `<!-- AGY-BRIDGE:AUTO-STATE:START/END -->`
+    Progress State written to `.agy-bridge/LIVE_STATE.md`. Agents get the compact rendering
+    (`build_compact_state_block`, ~500-token budget) injected instead.
     Why compact here + full on disk:
       - `CLAUDE.md` / `AGENTS.md` are loaded on EVERY turn; dumping raw transcripts burns rate limits and causes context rot.
       - This block gives every agent the exact live state (Modified Files Matrix, Git status/diff stat, and clean last progress per IDE),
         while pointing to `HANDOFF_CONTEXT.md` (Layer 2) and `.agy-bridge/sessions/*.md` (Layer 3) for 0-token on-demand deep lookup.
     """
-    _, branch_out, _ = run_git(active_workspace, ["branch", "--show-current"])
-    _, head_sha, _ = run_git(active_workspace, ["rev-parse", "--short", "HEAD"])
-    _, status_out, _ = run_git(active_workspace, ["status", "-s"])
-    _, diff_stat, _ = run_git(active_workspace, ["diff", "--stat"])
-    _, log_out, _ = run_git(active_workspace, ["log", "-n", "5", "--oneline"])
-
-    rep_sessions = select_representative_sessions(all_parsed_sessions, max_sessions=4)
-    decisions = get_repo_decisions(active_workspace, limit=6)
-    interrupted = get_recent_interrupted_events(active_workspace, limit=2)
+    ctx = ctx or collect_state_context(active_workspace, all_parsed_sessions)
+    branch_out, head_sha = ctx["branch"], ctx["head"]
+    status_out, diff_stat, log_out = ctx["status"], ctx["diff_stat"], ctx["log"]
+    rep_sessions, decisions, interrupted = ctx["rep_sessions"], ctx["decisions"], ctx["interrupted"]
 
     lines: List[str] = []
     lines.append(AUTO_STATE_START)
@@ -3539,27 +3606,9 @@ def build_auto_state_block(
     # Section: Live Git, Worktrees & Active Dev Servers State
     lines.append(f"### {sec_num}. Live Git & Worktrees State")
     sec_num += 1
-    base_repo_w, _, all_wt_paths = resolve_repo_and_worktree(active_workspace)
-    dev_servers = discover_project_dev_servers(all_wt_paths)
-    lines.extend(format_dev_servers_lines(dev_servers, active_workspace))
-    try:
-        pf_conflicts = preflight_port_conflicts(
-            active_workspace, all_wt_paths, dev_servers, cache_dir=get_git_common_bridge_dir(base_repo_w)
-        )
-        lines.extend(format_preflight_lines(pf_conflicts, active_workspace))
-    except Exception:
-        pass
-    if len(all_wt_paths) > 1:
-        for wp in all_wt_paths:
-            if not wp.exists():
-                continue
-            _, w_br, _ = run_git(wp, ["branch", "--show-current"])
-            _, w_sha, _ = run_git(wp, ["rev-parse", "--short", "HEAD"])
-            _, w_st, _ = run_git(wp, ["status", "-s"])
-            dirty_cnt = len([ln for ln in (w_st or "").splitlines() if ln.strip()])
-            role_tag = "ACTIVE WORKTREE" if wp == active_workspace else ("BASE REPO" if wp == base_repo_w else "WORKTREE")
-            dirty_tag = f"⚠️ {dirty_cnt} uncommitted file(s)" if dirty_cnt > 0 else "clean"
-            lines.append(f"- **`[{role_tag}]`** `{wp}` (`{w_br or 'HEAD'}@{w_sha or 'init'}`, {dirty_tag})")
+    lines.extend(ctx["dev_lines"])
+    lines.extend(ctx["pf_lines"])
+    lines.extend(ctx["wt_lines"])
     lines.append("```text")
     lines.append(f"# git status -s ({active_workspace.name}):\n{status_out or '(clean working tree)'}")
     if diff_stat:
@@ -3645,6 +3694,163 @@ def build_auto_state_block(
     return redact_secrets("\n".join(lines) + "\n")
 
 
+def _clip(text: str, n: int) -> str:
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return t if len(t) <= n else t[: max(1, n - 1)].rstrip() + "…"
+
+
+# Progressively tighter renderings of the compact block until it fits the token budget.
+_COMPACT_LEVELS = [
+    # sessions, files/session, outcome chars, prompt chars, decisions, decision chars, status lines, log lines, infra lines
+    dict(sessions=4, files=3, outcome=300, prompt=110, decisions=4, dchars=150, status=6, log=3, infra=4),
+    dict(sessions=3, files=3, outcome=200, prompt=80, decisions=3, dchars=110, status=4, log=2, infra=3),
+    dict(sessions=3, files=2, outcome=130, prompt=0, decisions=2, dchars=90, status=3, log=0, infra=2),
+    dict(sessions=2, files=1, outcome=80, prompt=0, decisions=1, dchars=70, status=2, log=0, infra=1),
+]
+
+
+def _render_compact_state(ctx: Dict[str, Any], active_workspace: Path, lv: Dict[str, int]) -> str:
+    def _rel(fp: str) -> str:
+        try:
+            return str(Path(fp).resolve().relative_to(active_workspace.resolve()))
+        except Exception:
+            return Path(fp).name
+
+    out: List[str] = [AUTO_STATE_START, "## 🔄 Cross-Agent Live Progress State (compact)"]
+    out.append(
+        "> Shared by Antigravity/Claude/Codex/WorkBuddy. Check the matrix before editing files another agent touched. "
+        "Full state: `.agy-bridge/LIVE_STATE.md`; logs: `.agy-bridge/sessions/<agent>_<id>.md`, `HANDOFF_CONTEXT.md`; "
+        "MCP: `bridge_get_state` (full=true), `bridge_search_history`."
+    )
+    out.append(f"- **Synced**: `{now_iso()}` | `{active_workspace.name}` | `{ctx['branch'] or 'main'}` (`HEAD={ctx['head'] or 'init'}`)")
+    for ev in (ctx["interrupted"] or [])[:1]:
+        raw = str(ev.get("payload_json", ""))
+        reason = ""
+        try:
+            pj = json.loads(raw)
+            for k in ("error", "error_details", "error_type", "reason", "message"):
+                if isinstance(pj, dict) and pj.get(k):
+                    reason = str(pj[k])
+                    break
+        except Exception:
+            pass
+        out.append(f"- ⚠️ **StopFailure** `[{str(ev.get('agent', '')).upper()}]` `{str(ev.get('session_id', ''))[:8]}` `{ev.get('created_at', '')}`: "
+                   f"{_clip(reason or raw, 140)}")
+
+    rep = ctx["rep_sessions"]
+    out.append("### Sessions & edited files")
+    if rep:
+        for ps in rep[: lv["sessions"]]:
+            ag = ps.get("agent", "agent")
+            sid = ps.get("sessionId", "")
+            turns = len(ps.get("allTurns") or ps.get("turns") or [])
+            mf = ps.get("modifiedFiles") or []
+            shown = ", ".join(f"`{_rel(f)}`" for f in mf[: lv["files"]])
+            more = f" +{len(mf) - lv['files']} more" if len(mf) > lv["files"] else ""
+            out.append(f"- `[{ag.upper()}]` {_clip(ps.get('title', ''), 45)} (`{sid[:8]}`, {turns} turns): {shown + more if mf else 'no edits'}")
+        if len(rep) > lv["sessions"]:
+            out.append(f"- *(+{len(rep) - lv['sessions']} more sessions in LIVE_STATE.md)*")
+    else:
+        out.append("- *(no recorded sessions yet)*")
+
+    decs = ctx["decisions"] or []
+    if decs:
+        out.append("### Decisions & dead-ends")
+        for d in decs[: lv["decisions"]]:
+            kv = d.get("kind") or "decision"
+            tag = "🚫 DEAD-END" if kv == "dead_end" else ("❓ OPEN" if kv == "open_question" else "✅")
+            out.append(f"- {tag} `[{str(d.get('agent', '')).upper()}]`: {_clip(d.get('summary', ''), lv['dchars'])}")
+        if len(decs) > lv["decisions"]:
+            out.append(f"- *(+{len(decs) - lv['decisions']} more)*")
+
+    out.append("### Git & ports")
+    infra = ctx["dev_lines"] + ctx["pf_lines"] + ctx["wt_lines"]
+    out.extend(_clip(x, 260) for x in infra[: lv["infra"]])
+    if len(infra) > lv["infra"]:
+        out.append(f"- *(+{len(infra) - lv['infra']} more port/worktree lines in LIVE_STATE.md)*")
+    st = [ln for ln in (ctx["status"] or "").splitlines() if ln.strip()]
+    out.append("```text")
+    out.append(f"git status -s: {'(clean)' if not st else ''}")
+    out.extend(st[: lv["status"]])
+    if len(st) > lv["status"]:
+        out.append(f"… +{len(st) - lv['status']} more")
+    if lv["log"]:
+        out.extend((ctx["log"] or "").splitlines()[: lv["log"]])
+    out.append("```")
+
+    # ONE entry per agent = its latest session: last request + 1–2 lines of outcome. The rest lives in the mirrors.
+    seen = set()
+    snap: List[str] = []
+    for ps in rep:
+        ag = ps.get("agent", "agent")
+        if ag in seen:
+            continue
+        seen.add(ag)
+        turns = ps.get("allTurns") or ps.get("turns") or []
+        outcome = ""
+        prompt = ""
+        for t in reversed(turns):
+            if t.get("role") == "assistant" and not outcome:
+                cand = extract_clean_progress_text(t.get("text") or "", max_chars=lv["outcome"] + 40)
+                if cand and not cand.startswith("*(Executed tools:") and not is_meta_handoff_text(cand) and cand != "No response requested.":
+                    outcome = _clip(cand, lv["outcome"])
+            elif t.get("role") == "user" and not prompt and lv["prompt"]:
+                cand = extract_clean_progress_text(t.get("text") or "", max_chars=lv["prompt"] + 40)
+                if cand and not is_meta_handoff_text(cand):
+                    prompt = _clip(cand, lv["prompt"])
+            if outcome and (prompt or not lv["prompt"]):
+                break
+        if not (outcome or prompt):
+            continue
+        row = f"- `[{ag.upper()} {ps.get('sessionId', '')[:8]}]`"
+        if prompt:
+            row += f" asked: {prompt} →"
+        row += f" {outcome or '(no outcome yet)'}"
+        snap.append(row)
+    if snap:
+        out.append("### Latest per agent")
+        out.extend(snap)
+    out.append(AUTO_STATE_END)
+    return redact_secrets("\n".join(out) + "\n")
+
+
+def build_compact_state_block(
+    active_workspace: Path,
+    all_parsed_sessions: List[Dict[str, Any]],
+    ctx: Optional[Dict[str, Any]] = None,
+    budget_tokens: Optional[int] = None,
+) -> str:
+    """
+    What agents actually receive: latest session per agent (1–2 lines), ≤3 edited files per session (+N more),
+    trimmed level by level until est_tokens (len/4) ≤ budget (AGY_BRIDGE_INJECT_TOKENS, default 500).
+    """
+    budget = budget_tokens or inject_token_budget()
+    ctx = ctx or collect_state_context(active_workspace, all_parsed_sessions)
+    text = ""
+    for lv in _COMPACT_LEVELS:
+        text = _render_compact_state(ctx, active_workspace, lv)
+        if est_tokens(text) <= budget:
+            return text
+    return fit_to_token_budget(text, budget)
+
+
+def build_auto_state_blocks(
+    project_name: str,
+    active_workspace: Path,
+    agy_project_id: str,
+    all_parsed_sessions: List[Dict[str, Any]],
+    matched_sessions: List[Dict[str, Any]],
+    max_budget_bytes: int = 4500,
+    budget_tokens: Optional[int] = None,
+) -> Tuple[str, str]:
+    """(full, compact) from one shared context pass — git/lsof/docker run once."""
+    ctx = collect_state_context(active_workspace, all_parsed_sessions)
+    full = build_auto_state_block(project_name, active_workspace, agy_project_id, all_parsed_sessions,
+                                 matched_sessions, max_budget_bytes, ctx=ctx)
+    compact = build_compact_state_block(active_workspace, all_parsed_sessions, ctx=ctx, budget_tokens=budget_tokens)
+    return full, compact
+
+
 AUTO_BOILERPLATE_MARKER = "Project managed and synchronized across **Antigravity 2.0**, **Claude Code / Desktop**"
 
 
@@ -3653,6 +3859,7 @@ def sync_claude_and_agents_md(
     project_name: str,
     auto_state_block: Optional[str] = None,
     write_tracked_docs: bool = False,
+    compact_block: Optional[str] = None,
 ) -> List[str]:
     """
     Writes the live auto-state block into git-ignored `.agy-bridge/LIVE_STATE.md` and
@@ -3712,6 +3919,12 @@ def sync_claude_and_agents_md(
                 atomic_write_text(common_live, auto_state_block, mode=0o600)
             except Exception:
                 pass
+            if compact_block:
+                try:
+                    atomic_write_text(p / ".agy-bridge" / COMPACT_STATE_FILENAME, compact_block, mode=0o600)
+                    atomic_write_text(get_git_common_bridge_dir(p) / COMPACT_STATE_FILENAME, compact_block, mode=0o600)
+                except Exception:
+                    pass
         if final_doc_content:
             for fname in ("CLAUDE.md", "AGENTS.md"):
                 target = p / fname
@@ -4334,7 +4547,7 @@ def perform_three_layer_sync(
                 atomic_write_text(hf, md, mode=0o600)
                 written_handoffs.append(str(hf))
 
-        # Layer 1: Build ~350-token Progress State block
+        # Layer 1: full Progress State (disk) + compact ~500-token rendering (what agents get injected)
         human_doc_bytes = 1200
         for gp in all_git_paths:
             for fn in ("CLAUDE.md", "AGENTS.md"):
@@ -4343,7 +4556,7 @@ def perform_three_layer_sync(
                     clean_h = strip_auto_state_block(f.read_text(encoding="utf-8", errors="replace"))
                     human_doc_bytes = max(human_doc_bytes, len(clean_h.encode("utf-8")))
         auto_budget = max(4500, min(16000, AGY_RULE_MAX_BYTES - human_doc_bytes))
-        auto_block = build_auto_state_block(
+        auto_block, compact_block = build_auto_state_blocks(
             project_name,
             active_ws,
             project_id,
@@ -4356,6 +4569,7 @@ def perform_three_layer_sync(
             project_name,
             auto_state_block=auto_block,
             write_tracked_docs=write_tracked_docs,
+            compact_block=compact_block,
         )
         return matched_sessions, all_parsed_sessions, written_mirrors, written_handoffs, synced_docs
 
@@ -5213,7 +5427,7 @@ def cmd_hook_sync(args: argparse.Namespace) -> int:
     Zero-Terminal lifecycle hook handler for both Claude Code/Desktop and Antigravity 2.0:
       - Handles `SessionStart`, `UserPromptSubmit`, `PreInvocation`, `PostToolUse`, `Stop`, and `StopFailure`.
       - Syncs state into `.git/agy-bridge/state.sqlite` + `.agy-bridge/LIVE_STATE.md` without dirtying `git status`.
-      - Injects the ~350-token `LIVE_STATE.md` into the agent on `SessionStart` or when another agent updated the repo
+      - Injects the compact (≤500-token) `LIVE_STATE.compact.md` (full `LIVE_STATE.md` stays on disk) into the agent on `SessionStart` or when another agent updated the repo
         (delta cursor check so zero extra tokens are spent if nothing changed in other IDEs!).
       - On `StopFailure` (rate limit / API crash), logs the failure and triggers a macOS notification.
     """
@@ -5289,8 +5503,12 @@ def cmd_hook_sync(args: argparse.Namespace) -> int:
                 sync_ns = argparse.Namespace(target=str(p), workspace=str(p), quiet=True, write_docs=False)
                 cmd_sync(sync_ns)
 
-            if live_file.exists():
-                live_state_content = live_file.read_text(encoding="utf-8", errors="replace").strip()
+            compact_file = bdir / COMPACT_STATE_FILENAME
+            inject_file = compact_file if compact_file.exists() else live_file
+            if inject_file.exists():
+                live_state_content = fit_to_token_budget(
+                    inject_file.read_text(encoding="utf-8", errors="replace").strip(), inject_token_budget()
+                )
                 # Compute delta hash ignoring the timestamp line
                 stable_lines = [
                     ln for ln in live_state_content.splitlines()
@@ -5714,11 +5932,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 MCP_TOOLS_SCHEMA = [
     {
         "name": "bridge_get_state",
-        "description": "Get live cross-agent progress, modified files, worktrees, git status, and decisions.",
+        "description": "Live cross-agent state: sessions, edits, git, decisions (compact; full=true for all).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project": {"type": "string", "description": "Project path/name (optional)"},
+                "project": {"type": "string", "description": "Project path/name"},
+                "full": {"type": "boolean"},
             },
         },
     },
@@ -5806,8 +6025,12 @@ def handle_mcp_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]
     if name == "bridge_get_state":
         proj_obj = register_or_update_agy_project(base_repo.name, all_git_paths)
         perform_three_layer_sync(base_repo.name, base_repo, active_ws, all_git_paths, proj_obj["id"], write_tracked_docs=False)
-        live_file = active_ws / ".agy-bridge" / "LIVE_STATE.md"
+        live_file = active_ws / ".agy-bridge" / ("LIVE_STATE.md" if arguments.get("full") else COMPACT_STATE_FILENAME)
+        if not live_file.exists():
+            live_file = active_ws / ".agy-bridge" / "LIVE_STATE.md"
         txt = live_file.read_text(encoding="utf-8", errors="replace") if live_file.exists() else "No state found."
+        if not arguments.get("full"):
+            txt = fit_to_token_budget(txt, inject_token_budget())
         return {"content": [{"type": "text", "text": txt}]}
 
     if name == "bridge_continue_task":

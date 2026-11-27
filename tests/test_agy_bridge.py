@@ -1031,6 +1031,74 @@ class TestAgyBridgeV03(unittest.TestCase):
         self.assertIn("⛔ Compose pre-flight", before)
         print("\nDOCKER-PS-OK   :", before, "\nDOCKER-PS-FAIL :", after)
 
+    def test_21_compact_injection_stays_within_token_budget(self) -> None:
+        from unittest import mock
+
+        repo = self.tmp_dir / "big-state-repo"
+        self._init_git_repo(repo)
+        for i in range(14):
+            (repo / f"mod_{i}.py").write_text("x = 1\n", encoding="utf-8")  # 14 uncommitted files
+
+        def mk(agent: str, n: int):
+            long_text = "Implemented the feature and refactored the module in detail. " * 40
+            turns = []
+            for k in range(6):
+                turns.append({"role": "user", "text": f"{agent} request {n}-{k}: please keep going with a long task description " * 6})
+                turns.append({"role": "assistant", "text": f"{agent} outcome {n}-{k}: " + long_text})
+            return {
+                "agent": agent, "sessionId": f"{agent[:2]}{n:02d}beef-aaaa-bbbb", "title": f"{agent} very long session title number {n} " * 3,
+                "lastModified": f"2026-11-{10 + n:02d} 10:00:00 UTC", "mtime": 1000 + n,
+                "allTurns": turns, "initialUserGoal": "Long initial goal " * 30,
+                "modifiedFiles": [str(repo / f"src/module_{n}_{j}.py") for j in range(25)],
+                "readFiles": [str(repo / f"docs/read_{n}_{j}.md") for j in range(25)],
+            }
+
+        sessions = [mk("claude", n) for n in range(7)] + [mk("antigravity", n) for n in range(6)]  # 13 sessions, 2 agents
+        for i in range(8):
+            ab.record_repo_decision(repo, f"Decision {i}: " + "we chose approach X over Y because of Z " * 6, reason="r" * 200, agent="claude")
+
+        full, compact = ab.build_auto_state_blocks("big-state-repo", repo, "agy-id", sessions, [])
+        self.assertGreater(ab.est_tokens(full), 1500)  # the old problem: full state is huge
+        self.assertLessEqual(ab.est_tokens(compact), 500)
+        self.assertLess(len(compact), len(full) / 3)
+        self.assertRegex(compact, r"`src/module_6_0\.py`.*\+2\d more")  # 25 edited files, only the first few shown
+        self.assertNotIn("module_6_5.py", compact)
+        # snapshot: one entry per agent (its latest session), not per session
+        self.assertEqual(compact.count("### Latest per agent"), 1)
+        snap = compact.split("### Latest per agent")[1]
+        self.assertEqual(len([ln for ln in snap.splitlines() if ln.startswith("- `[")]), 2)
+        self.assertIn("cl06beef", snap)   # latest claude session
+        self.assertIn("an05beef", snap)   # latest antigravity session
+        self.assertNotIn("cl05beef", snap)
+        # the complete picture is still in the full block
+        self.assertIn("Latest Progress Snapshot", full)
+
+        # configurable budget: tighter budgets are honoured
+        for tok in (300, 200):
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_INJECT_TOKENS": str(tok)}):
+                self.assertEqual(ab.inject_token_budget(), tok)
+                _, c2 = ab.build_auto_state_blocks("big-state-repo", repo, "agy-id", sessions, [])
+                self.assertLessEqual(ab.est_tokens(c2), tok)
+                self.assertTrue(c2.rstrip().endswith(ab.AUTO_STATE_END))
+        # last-resort trimming keeps the END marker and fits
+        trimmed = ab.fit_to_token_budget(full, 150)
+        self.assertLessEqual(ab.est_tokens(trimmed), 150)
+        self.assertTrue(trimmed.rstrip().endswith(ab.AUTO_STATE_END))
+
+        # end to end: sync writes full + compact; the hook injects the compact one, never above budget
+        ab.sync_claude_and_agents_md([repo], "big-state-repo", auto_state_block=full, write_tracked_docs=False, compact_block=compact)
+        live = (repo / ".agy-bridge" / "LIVE_STATE.md").read_text(encoding="utf-8")
+        comp_file = (repo / ".agy-bridge" / ab.COMPACT_STATE_FILENAME).read_text(encoding="utf-8")
+        self.assertEqual(live, full)
+        self.assertEqual(comp_file, compact)
+        payload = json.dumps({"cwd": str(repo), "hook_event_name": "SessionStart"})
+        env = {**os.environ, "AGY_BRIDGE_INJECT_TOKENS": "120"}
+        r = subprocess.run([sys.executable, str(AGY_BRIDGE_BIN), "hook-sync", "--event", "SessionStart"],
+                           input=payload, capture_output=True, text=True, check=True, env=env)
+        injected = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(ab.est_tokens(injected), 120)
+        self.assertTrue(injected.rstrip().endswith(ab.AUTO_STATE_END))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

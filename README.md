@@ -18,7 +18,7 @@ When you hit a rate limit mid-task in **Claude Code**, or switch to **Antigravit
 
 `agy-bridge v0.3` solves all three **with zero Terminal commands required during your workflow**:
 - **Invisible Lifecycle Hooks** (`SessionStart`, `UserPromptSubmit` / `PreInvocation`, `PostToolUse`, `Stop`, `StopFailure`) checkpoint progress after every file edit and rate-limit crash.
-- **Zero Git Noise**: Tracked `CLAUDE.md` and `AGENTS.md` stay **100% clean**. A ~350-token Progress State is dynamically injected into agent memory only when another IDE actually changed state (**0 extra tokens** on normal mid-session turns via a SHA-256 delta cursor).
+- **Zero Git Noise**: Tracked `CLAUDE.md` and `AGENTS.md` stay **100% clean**. A compact Progress State (hard budget **~500 tokens**, `AGY_BRIDGE_INJECT_TOKENS`, estimated as chars/4) is dynamically injected into agent memory only when another IDE actually changed state (**0 extra tokens** on normal mid-session turns via a SHA-256 delta cursor). The full state stays on disk. Measured (chars/4): a small project (1 session) injects ~200 tokens (full file ~360); a busy workspace (12 sessions, 2 agents) injects ~440 (full file ~1,900 — the earlier "~350" only held for small projects).
 - **Shared SQLite WAL + FTS5 Across All Worktrees**: Stored once in `$(git rev-parse --git-common-dir)/agy-bridge/state.sqlite` with `fcntl.flock` concurrency safety, linking all `.claude/worktrees/<name>` with the base repository and tracking uncommitted diffs, architectural decisions, failed dead-ends, and open questions.
 - **Active Dev Servers & Port Detection**: Automatically detects running local dev servers (`localhost:3000 (node, PID 12345)`) bound to the project or active worktree so the next agent never spawns a duplicate server on a busy port.
 - **Compose Pre-flight (before `docker compose up`)**: runs `docker compose config --format json` (1.5s timeout, cached by compose/`.env` mtime, only on SessionStart/Stop) and flags `⛔` when a published host port is already taken by a neighbor worktree or another process — so the bind never fails. `AGY_BRIDGE_NO_DOCKER=1` disables it.
@@ -49,7 +49,7 @@ flowchart TD
 
     subgraph Storage["Shared Across Base Repo & All Git Worktrees"]
         SQL[("<git-common-dir>/agy-bridge/state.sqlite\nSQLite WAL + FTS5 + Decisions & Dead-Ends")]
-        L1["Layer 1: .agy-bridge/LIVE_STATE.md (~350 tokens)\nHEAD sha, Modified Files Matrix, Decisions, Last Outcome"]
+        L1["Layer 1: .agy-bridge/LIVE_STATE.md (full, on disk) + LIVE_STATE.compact.md (≤500 tokens, injected)\nHEAD sha, Modified Files Matrix, Decisions, Last Outcome"]
         L2["Layer 2: HANDOFF_CONTEXT.md\nUncommitted git diff + Reasoning & Tool Chains"]
         L3["Layer 3: .agy-bridge/sessions/<agent>_<id>.md\n100% Unabridged Turn 1 -> End Mirrors (Secret-Redacted)"]
     end
@@ -101,7 +101,7 @@ Once installed, you **never need to open Terminal** to sync or switch IDEs:
 
 | MCP Tool | Description |
 | :--- | :--- |
-| `bridge_get_state` | Returns the live ~350-token Progress State, modified files matrix, multi-worktree `git status`, active dev servers/ports, `StopFailure` alerts, and recorded decisions/dead-ends/open-questions. |
+| `bridge_get_state` | Returns the compact (≤500-token, `full=true` for everything) live Progress State, modified files matrix, multi-worktree `git status`, active dev servers/ports, `StopFailure` alerts, and recorded decisions/dead-ends/open-questions. |
 | `bridge_continue_task` | One-step failover: auto-detects the latest active or interrupted session across IDEs, syncs all 3 layers + running dev servers, and continues in the current or target IDE. |
 | `bridge_record_decision` | Records an architectural `decision`, rejected `dead_end`, or `open_question` in `<git-common-dir>/agy-bridge/state.sqlite` with `HEAD sha` attribution. |
 | `bridge_search_history` | Instant SQLite `FTS5` full-text search across all unabridged session transcripts of the project. |
